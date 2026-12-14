@@ -3,7 +3,7 @@
 SPDX-License-Identifier: GPL-3.0-or-later
 
 Naztronomy - Smart Telescope Preprocessing script
-Version: 2.0.7
+Version: 2.0.8
 =====================================
 
 The author of this script is Nazmus Nasir (Naztronomy) and can be reached at:
@@ -25,6 +25,13 @@ The following subdirectories are optional:
 """
 CHANGELOG:
 
+2.0.8 - Added Vaonis Vespera Pro (auto-detected via INSTRUME 'vesperapro', focal
+        length/pixel size read from its FOCAL/PIXSZ headers, SPCC sensor Sony IMX676)
+      - New optional "Target" field (object name, decimal degrees or
+        HH:MM:SS +DD:MM:SS) used as plate solving centre for frames without RA/DEC
+      - Focal length and pixel size passed to plate solving where known
+      - A failed seqplatesolve falls back to regular registration again
+        instead of silently continuing without registration data
 2.0.7 - Improve DWARF experience using code from DeepSkyLab (find lights/dark/bias/flat files and filter thanks to shotsInfo.json - @pasdeloup)
       - Fix for Unistellar scopes (@nicastel)
       - Refactored directory selection for better maintainability
@@ -127,6 +134,7 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
     QProgressBar,
@@ -143,8 +151,8 @@ from sirilpy import LogColor
 # from tkinter import filedialog
 
 APP_NAME = "Naztronomy - Smart Telescope Preprocessing"
-VERSION = "2.0.7"
-BUILD = "20260927"
+VERSION = "2.0.8"
+BUILD = "20261214"
 AUTHOR = "Nazmus Nasir"
 WEBSITE = "https://www.Naztronomy.com"
 YOUTUBE = "https://www.YouTube.com/Naztronomy"
@@ -161,10 +169,19 @@ TELESCOPES = [
     "Dwarf 2",
     "Dwarflab Draco",
     "Celestron Origin",
+    "Vaonis Vespera Pro",
     "Unistellar eVscope 1 / eQuinox 1",
     "Unistellar eVscope 2 / eQuinox 2",
     "Unistellar Odyssey / Odyssey Pro",
 ]
+
+# Focal length (mm) and pixel size (µm) passed to plate solving for scopes
+# whose FITS headers lack the standard FOCALLEN/XPIXSZ keywords.
+# For the Vespera Pro the FOCAL/PIXSZ header values take precedence.
+TELESCOPE_OPTICS = {
+    "Dwarf 2": (100.0, 1.45),
+    "Vaonis Vespera Pro": (250.0, 2.0),
+}
 
 FILTER_OPTIONS_MAP = {
     "ZWO Seestar S30": ["No Filter (Broadband)", "LP (Narrowband)"],
@@ -176,6 +193,7 @@ FILTER_OPTIONS_MAP = {
     "Dwarf 2": ["Astro filter (UV/IR)"],
     "Dwarflab Draco": ["Astro filter (UV/IR)", "Dual-Band"],
     "Celestron Origin": ["No Filter (Broadband)"],
+    "Vaonis Vespera Pro": ["No Filter (Broadband)"],
     "Unistellar eVscope 1 / eQuinox 1": ["No Filter (Broadband)"],
     "Unistellar eVscope 2 / eQuinox 2": ["No Filter (Broadband)"],
     "Unistellar Odyssey / Odyssey Pro": ["No Filter (Broadband)"],
@@ -227,6 +245,9 @@ FILTER_COMMANDS_MAP = {
         "No Filter (Broadband)": ["-oscfilter=UV/IR Block"],
     },
     "Celestron Origin": {
+        "No Filter (Broadband)": ["-oscfilter=UV/IR Block"],
+    },
+    "Vaonis Vespera Pro": {
         "No Filter (Broadband)": ["-oscfilter=UV/IR Block"],
     },
 }
@@ -296,6 +317,10 @@ class PreprocessingInterface(QMainWindow):
         self.chosen_telescope = "ZWO Seestar S30"
         self.telescope_options = TELESCOPES
         self.target_coords = None
+        # (focal_mm, pixel_um) read from the lights' FITS header, if the scope
+        # writes them under non-standard keywords (Vespera Pro: FOCAL/PIXSZ)
+        self.header_optics = None
+        self.target_edit = None
         self.telescope_combo = None
         self.filter_combo = None
         self.dwarf = None
@@ -511,7 +536,8 @@ class PreprocessingInterface(QMainWindow):
             "DWARF II": "Dwarf 2",
             "Draco": "Dwarflab Draco",
             "Origin": "Celestron Origin",
-            "eVscope v1.0": "Unistellar eVscope 1 / eQuinox 1",
+            "vesperapro": "Vaonis Vespera Pro",  # INSTRUME = 'vesperapro-<id>'
+            "eVscope v1.0":"Unistellar eVscope 1 / eQuinox 1",
             "eVscope v2.0": "Unistellar eVscope 2 / eQuinox 2",
             "odyssey": "Unistellar Odyssey / Odyssey Pro",
         }
@@ -546,13 +572,28 @@ class PreprocessingInterface(QMainWindow):
                 creator = header.get("CREATOR", "")
                 camera = header.get("CAMERA", "")
                 origin = header.get("ORIGIN", "")
+                instrume = header.get("INSTRUME", "")
 
                 # Try to map telescope name, using startswith for partial matches
                 mapped_telescope = "ZWO Seestar S30"  # default
                 found_match = False
 
-                # Filter out empty header values
+                # Filter out empty header values. INSTRUME is only consulted for
+                # Vaonis, which writes no TELESCOP/CREATOR/CAMERA keywords.
                 header_values = [v for v in [telescop, creator, camera] if v]
+                if str(instrume).lower().startswith("vesperapro"):
+                    header_values.append("vesperapro")
+
+                # Vespera Pro: remember focal length / pixel size from its
+                # non-standard FOCAL / PIXSZ keywords for plate solving.
+                if "vesperapro" in header_values:
+                    default_focal, default_pixel = TELESCOPE_OPTICS["Vaonis Vespera Pro"]
+                    try:
+                        focal = float(header.get("FOCAL", default_focal))
+                        pixel = float(header.get("PIXSZ", default_pixel))
+                    except (TypeError, ValueError):
+                        focal, pixel = default_focal, default_pixel
+                    self.header_optics = (focal, pixel)
 
                 # Check map against available headers
                 for telescope_local_name, ui_name in telescope_map.items():
@@ -735,29 +776,104 @@ class PreprocessingInterface(QMainWindow):
             )
 
     # Plate solve on sequence runs when file count < 2048
-    def seq_plate_solve(self, seq_name):
-        """Runs the siril command 'seqplatesolve' to plate solve the converted files."""
+    def seq_plate_solve(self, seq_name, pixel_scale=1.0):
+        """Runs the siril command 'seqplatesolve' to plate solve the converted files.
+
+        pixel_scale: drizzle factor of the images in the sequence (1.0 for
+        light frames); the known pixel size is divided by it.
+        """
         # self.siril.cmd("cd", "process")
         args = ["seqplatesolve", seq_name]
 
-        if self.chosen_telescope == "Dwarf 2":
+        # Approximate image centre: from the "Target" field or, for some
+        # scopes, from the FITS header (extract_coords_from_fits).
+        if self.target_coords:
             args.append(self.target_coords)
-            focal_len = 100
-            pixel_size = 1.45
-            args.append(f"-focal={focal_len}")
-            args.append(f"-pixelsize={pixel_size}")
+
+        optics = self.get_plate_solve_optics()
+        if optics:
+            focal_len, pixel_size = optics
+            if pixel_scale:
+                pixel_size = pixel_size / pixel_scale
+            args.append(f"-focal={focal_len:g}")
+            args.append(f"-pixelsize={pixel_size:g}")
 
         args.extend(
             ["-nocache", "-force", "-disto=ps_distortion", "-order=4", "-radius=25"]
         )
 
+        self.siril.log(" ".join(str(arg) for arg in args), LogColor.BLUE)
         try:
             self.siril.cmd(*args)
             self.siril.log(f"Platesolved {seq_name}", LogColor.GREEN)
             return True
         except (s.DataError, s.CommandError, s.SirilError) as e:
+            # Returning True here (as 2.0.7 did, to work around a false error)
+            # skipped the registration fallback, so frames were silently lost
+            # when solving really failed (e.g. FITS without RA/DEC).
             self.siril.log(f"seqplatesolve failed: {e}", LogColor.RED)
-            return True  # TODO: disabling fallback because Siril seems to be throwing a false error
+            if not self.target_coords:
+                self.siril.log(
+                    "No target coordinates were given. If your FITS files have no "
+                    "RA/DEC (e.g. Vaonis Vespera), enter the target in the "
+                    "'Target' field.",
+                    LogColor.SALMON,
+                )
+            return False
+
+    def get_plate_solve_optics(self):
+        """(focal_mm, pixel_um) to pass to plate solving, or None to let Siril
+        use the FITS header / its preferences."""
+        if self.chosen_telescope == "Vaonis Vespera Pro" and self.header_optics:
+            return self.header_optics
+        return TELESCOPE_OPTICS.get(self.chosen_telescope)
+
+    def resolve_target(self, text):
+        """Turn the 'Target' field into 'ra_deg,dec_deg' for Siril.
+
+        Accepts decimal degrees ("148.97, 69.68" or "148.97 69.68"),
+        sexagesimal RA in hours ("09:55:52 +69:40:47", "09h55m52s +69d40m47s")
+        or an object name ("M82"; looked up online via astropy/Sesame).
+        Returns None for an empty field; raises ValueError if unresolvable.
+        """
+        text = (text or "").strip()
+        if not text:
+            return None
+
+        from astropy import units as u
+        from astropy.coordinates import SkyCoord
+
+        # 1) two plain numbers = decimal degrees
+        parts = [p for p in re.split(r"[,\s]+", text) if p]
+        if len(parts) == 2:
+            try:
+                ra, dec = float(parts[0]), float(parts[1])
+            except ValueError:
+                pass
+            else:
+                if not (0.0 <= ra < 360.0 and -90.0 <= dec <= 90.0):
+                    raise ValueError(
+                        f"Coordinates out of range: RA {ra}, Dec {dec} (degrees)"
+                    )
+                return f"{ra:.6f},{dec:.6f}"
+
+            # 2) sexagesimal, RA in hours
+            try:
+                coord = SkyCoord(parts[0], parts[1], unit=(u.hourangle, u.deg))
+                return f"{coord.ra.deg:.6f},{coord.dec.deg:.6f}"
+            except Exception:
+                pass
+
+        # 3) object name, needs an internet connection
+        try:
+            coord = SkyCoord.from_name(text)
+        except Exception as e:
+            raise ValueError(
+                f"Could not resolve '{text}': {e}\n"
+                "Enter coordinates instead, e.g. '148.97 69.68' or "
+                "'09:55:52 +69:40:47'."
+            )
+        return f"{coord.ra.deg:.6f},{coord.dec.deg:.6f}"
 
     # Regular registration if plate solve not available - No Mosaics
     def regular_register_seq(self, seq_name, drizzle_amount, pixel_fraction):
@@ -1224,10 +1340,31 @@ class PreprocessingInterface(QMainWindow):
 
         self.save_image("_og")
 
+    def image_plate_solve_args(self):
+        """Arguments for 'platesolve' on the loaded (stacked) image.
+
+        Siril syntax: platesolve [-force] [image_center_coords] [-focal=] [-pixelsize=]
+        Target coordinates are added when known. Focal length / pixel size are
+        only added for the Vespera Pro, whose stacked image carries no
+        FOCALLEN/XPIXSZ; with drizzle the effective pixel size shrinks.
+        """
+        args = ["platesolve", "-force"]
+        if self.target_coords:
+            args.append(self.target_coords)
+        if self.chosen_telescope == "Vaonis Vespera Pro":
+            optics = self.get_plate_solve_optics()
+            if optics:
+                focal_len, pixel_size = optics
+                if self.drizzle_status and self.drizzle_factor:
+                    pixel_size = pixel_size / self.drizzle_factor
+                args.append(f"-focal={focal_len:g}")
+                args.append(f"-pixelsize={pixel_size:g}")
+        return args
+
     def image_plate_solve(self):
         """Plate solve the loaded image with the '-force' argument."""
         try:
-            self.siril.cmd("platesolve", "-force")
+            self.siril.cmd(*self.image_plate_solve_args())
         except (s.DataError, s.CommandError, s.SirilError) as e:
             # turn off compression if error (if checked)
             if self.compression_checkbox.isChecked():
@@ -1252,6 +1389,8 @@ class PreprocessingInterface(QMainWindow):
             recoded_sensor = "Sony IMX678"
         elif oscsensor in ["Dwarf Mini"]:
             recoded_sensor = "Sony IMX662"
+        elif oscsensor in ["Vaonis Vespera Pro"]:
+            recoded_sensor = "Sony IMX676"
         elif "eVscope 1" in oscsensor:
             recoded_sensor = "Sony IMX224"
         elif "eVscope 2" in oscsensor:
@@ -1279,7 +1418,7 @@ class PreprocessingInterface(QMainWindow):
         # its WCS (or Siril doesn't recognise it as solved), so force a fresh
         # solve first; continue to SPCC even if it fails so the error surfaces there.
         try:
-            self.siril.cmd("platesolve", "-force")
+            self.siril.cmd(*self.image_plate_solve_args())
             self.siril.log("Plate solved image before SPCC", LogColor.GREEN)
         except (s.CommandError, s.DataError, s.SirilError) as e:
             self.siril.log(
@@ -1503,6 +1642,16 @@ class PreprocessingInterface(QMainWindow):
             <li>To use bias/flat/dark calibration, keep a copy of the telescope's
                 <b>CALI_FRAME/</b> directory in the parent of your selected directory; the
                 matching frames are fetched automatically.</li>
+            </ul>
+
+            <h3>Vaonis Vespera / FITS without coordinates</h3>
+            <ul>
+            <li>Some telescopes (e.g. Vaonis Vespera) write no RA/DEC into their FITS files.
+                Enter your target in the <b>Target</b> field so plate solving can find it:
+                an object name (e.g. <code>M82</code>, looked up online), decimal degrees
+                (<code>148.97 69.68</code>) or RA in hours + Dec
+                (<code>09:55:52 +69:40:47</code>).</li>
+            <li>If plate solving fails, the frames are aligned by their stars instead (no mosaic).</li>
             </ul>
 
             <h3>Mosaics</h3>
@@ -1743,6 +1892,26 @@ class PreprocessingInterface(QMainWindow):
         self.apply_bias_to_lights_checkbox.setChecked(False)
         self.apply_bias_to_lights_checkbox.setToolTip(apply_bias_tooltip)
         telescope_layout.addWidget(self.apply_bias_to_lights_checkbox, 3, 1)
+
+        # Target for plate solving (needed when the FITS have no RA/DEC)
+        target_label = QLabel("Target:")
+        target_label.setFont(title_font)
+        target_tooltip = (
+            "Approximate image centre for plate solving. Needed when your FITS "
+            "files contain no RA/DEC (e.g. Vaonis Vespera).\n"
+            "Accepted: object name (e.g. M82, looked up online), decimal degrees "
+            "(148.97 69.68) or RA in hours + Dec (09:55:52 +69:40:47).\n"
+            "Leave empty to use the coordinates from the FITS header."
+        )
+        target_label.setToolTip(target_tooltip)
+        telescope_layout.addWidget(target_label, 4, 0)
+
+        self.target_edit = QLineEdit()
+        self.target_edit.setPlaceholderText(
+            "optional, e.g. M82 or 09:55:52 +69:40:47"
+        )
+        self.target_edit.setToolTip(target_tooltip)
+        telescope_layout.addWidget(self.target_edit, 4, 1, 1, 3)
 
         return telescope_section
 
@@ -2339,6 +2508,33 @@ class PreprocessingInterface(QMainWindow):
             )
             return False
 
+        # Resolve the "Target" field (may look the name up online)
+        target_text = self.target_edit.text().strip() if self.target_edit else ""
+        try:
+            self.target_coords = self.resolve_target(target_text)
+        except ValueError as e:
+            QMessageBox.warning(self, "Target Not Found", str(e))
+            return False
+        if self.target_coords:
+            self.siril.log(
+                f"Target '{target_text}' -> {self.target_coords} (RA,Dec in degrees)",
+                LogColor.GREEN,
+            )
+        elif (
+            self.chosen_telescope == "Vaonis Vespera Pro"
+            and self.astrometry_gaia_available
+        ):
+            answer = QMessageBox.question(
+                self,
+                "No Target Given",
+                "Vespera FITS files contain no coordinates, so plate solving will "
+                "fail without a target. The frames will then be aligned by "
+                "their stars instead (no automatic mosaics, SPCC will likely "
+                "fail).\n\nContinue anyway?",
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return False
+
         # Check if old processing directories exist
         if (
             os.path.exists("sessions")
@@ -2601,9 +2797,23 @@ class PreprocessingInterface(QMainWindow):
                 shutil.rmtree(batch_dir, ignore_errors=True)
 
             self.convert_files(final_stack_seq_name)
-            self.seq_plate_solve(seq_name=final_stack_seq_name)
+            # The batch stacks are already drizzled, so their pixels are smaller
+            solved = self.seq_plate_solve(
+                seq_name=final_stack_seq_name,
+                pixel_scale=self.drizzle_factor if self.drizzle_status else 1.0,
+            )
             # turn off drizzle for this
             self.drizzle_status = False
+            if not solved:
+                self.siril.log(
+                    "Plate solving the batch stacks failed, falling back to regular registration.",
+                    LogColor.SALMON,
+                )
+                self.regular_register_seq(
+                    seq_name=final_stack_seq_name,
+                    drizzle_amount=drizzle_amount,
+                    pixel_fraction=pixel_fraction,
+                )
             # Force filters to 3 sigma
             self.seq_apply_reg(
                 seq_name=final_stack_seq_name,
@@ -2826,7 +3036,11 @@ class PreprocessingInterface(QMainWindow):
                 )  # Remove "pp_lights_" or just "lights_" if not flat calibrated
             seq_name = "bkg_" + seq_name
 
-        if self.chosen_telescope in ["Celestron Origin", "Dwarf 2"]:
+        # Coordinates typed into the "Target" field take precedence
+        if (
+            self.chosen_telescope in ["Celestron Origin", "Dwarf 2"]
+            and not self.target_coords
+        ):
             self.extract_coords_from_fits(prefix=seq_name)
 
         # Only do plate solve if local gaia is available!
