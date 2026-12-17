@@ -4647,7 +4647,9 @@ class PreprocessingInterface(QMainWindow):
         self.siril.log(
             f"Merging {len(panels)} pre-stacked mosaic panel(s)...", LogColor.BLUE
         )
-        process_dir = os.path.join(self.home_directory, "paneled_mosaic_process")
+        # Dedicated scratch dir so other workflows' folders are never modified.
+        process_dir = os.path.join(self.home_directory, "stitch_mosaic_process")
+        shutil.rmtree(process_dir, ignore_errors=True)
         lights_dir = os.path.join(process_dir, "lights")
         os.makedirs(lights_dir, exist_ok=True)
 
@@ -4710,7 +4712,7 @@ class PreprocessingInterface(QMainWindow):
 
         if clean_up_files:
             shutil.rmtree(process_dir, ignore_errors=True)
-            self.siril.log("Cleaned up paneled_mosaic_process directory", LogColor.BLUE)
+            self.siril.log("Cleaned up stitch_mosaic_process directory", LogColor.BLUE)
 
     # TODO: Replace paneled_mosaic boolean with target_mode enum for clarity and scalability
     def run_script(
@@ -4791,6 +4793,18 @@ class PreprocessingInterface(QMainWindow):
         )
         self.siril.cmd("close")
 
+        # Stitch-only must not touch existing processing dirs; users may be stitching from them.
+        if self.stitch_mosaic_radio.isChecked():
+            self.drizzle_status = False
+            self.stitch_mosaic_panels_only(
+                feather=feather,
+                feather_amount=feather_amount,
+                use_astrometry_net=use_astrometry_net,
+                clean_up_files=clean_up_files,
+            )
+            self.print_footer()
+            return
+
         # Check if old processing directories exist
         if (
             os.path.exists("sessions")
@@ -4842,16 +4856,6 @@ class PreprocessingInterface(QMainWindow):
                     LogColor.BLUE,
                 )
                 return
-        if self.stitch_mosaic_radio.isChecked():
-            self.drizzle_status = False
-            self.stitch_mosaic_panels_only(
-                feather=feather,
-                feather_amount=feather_amount,
-                use_astrometry_net=use_astrometry_net,
-                clean_up_files=clean_up_files,
-            )
-            self.print_footer()
-            return
 
         # Check files - if more than 2048, batch them:
         self.drizzle_status = drizzle
